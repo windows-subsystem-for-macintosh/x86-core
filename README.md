@@ -38,7 +38,7 @@ Contents:
 
 1. 查看所记录基线的路由：`python3 baseline-x86/route.py`。
 2. 将变更集应用到你自己的 x86-64 WSL2 基线树：`git apply baseline-x86/DIFF_FILE.patch`；用 `baseline-x86/ROLLBACK.sh` 回退。
-3. `route.py` 与 `verify.py` 假定原始工作区布局（相邻的 `wsl-native/` 与 `gpu-ops/` 目录），作为基线产生过程的存证保留，不是独立工具。
+3. `route.py` 与 `verify.py` 假定多仓并列的目录布局（相邻的 `wsl-native/` 与 `gpu-ops/` 目录），作为基线产生过程的存证保留，不是独立工具。
 
 **状态。** 命令行路径当前可验证；桌面移植尚未完成，粗糙属预期内。
 
