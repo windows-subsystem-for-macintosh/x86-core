@@ -1,0 +1,451 @@
+diff --git b/WSM-Local.cmd b/WSM-Local.cmd
+new file mode 100644
+index 0000000..54406e5
+--- /dev/null
++++ b/WSM-Local.cmd
+@@ -0,0 +1,4 @@
++@echo off
++setlocal
++wsl.exe -d WSM-Local --cd /home/wsm --exec /usr/local/bin/wsm %*
++exit /b %errorlevel%
+diff --git b/wsl-native/local/README.md b/wsl-native/local/README.md
+new file mode 100644
+index 0000000..3450740
+--- /dev/null
++++ b/wsl-native/local/README.md
+@@ -0,0 +1,18 @@
++# WSM-Local / 原生 x86-64
++
++本机使用 x86-64 WSL 2。只运行本机指令，没有 ARM 模拟器、指令翻译器、Docker 或远端执行。**这是命令行验证版，并非可启动的 macOS 桌面。**
++
++```powershell
++.\WSM-Local.cmd --info
++.\WSM-Local.cmd --check
++.\WSM-Local.cmd run uname -m
++.\WSM-Local.cmd run echo "WSM Intel"
++.\WSM-Local.cmd run basename /Applications/Test.app .app
++```
++
++- 只处理 inputs.sha256 中的 11 个本地 26B131 程序。native.py 从 Universal Mach-O 取出 x86_64，按 LC_MAIN、分段和链式重定位信息生成 GNU 链接输入。原始 Intel __TEXT 段保持逐字节不变，构建时从最终 ELF 中取回并逐字节核对。源文件不被覆盖。abi.c 仅提供这些命令需要的部分系统接口，调用的是 Linux，不是 XNU。主机名修改请求被拒绝。
++- 程序以普通用户 wsm 运行，访问的是本机 WSM-Local 的 Linux 文件系统。uname -m 返回 CPU 架构；uname -srm 反映真实宿主内核。--check 验证的是指定用例，不是所有命令行参数或完整的 Darwin ABI。
++- 当前只读素材盘为 WSM-Local 内 /opt/wsm/macos-26B131.ext4。发行版内 /opt/wsm/native 包含工具、architecture.txt、build.json 和 SHA256SUMS，不分发系统镜像或系统二进制文件。原 MateBook 的 WSM 和其启动入口不变。
++- 这个根目录只有 Intel 内核文件和部分 x86_64 命令；launchd、loginwindow、WindowServer、Finder 没有 x86_64 切片，且没有匹配的 Intel dyld 缓存。--desktop 会报出缺项并以 3 退出，不回退到其他架构。
++- 在开发机 Ubuntu-24.04 的本目录运行 `bash stage-inputs.sh` 只读提取指定样本，`bash deploy.sh` 构建并安装。需 gcc、静态 glibc、GNU binutils 和 Python 3。检查另一份已挂载系统用 `python3 audit.py /path/to/macos-root`，只读检查，不会因此自动支持启动。
++- ROLLBACK.sh 仅恢复独立工程副本至原先的 MateBook 联网基线，不卸载发行版或删除磁盘。
+diff --git b/wsl-native/local/abi.c b/wsl-native/local/abi.c
+new file mode 100644
+index 0000000..562fc69
+--- /dev/null
++++ b/wsl-native/local/abi.c
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Narrow libSystem ABI bridge. The Linux kernel provides the actual host values.
++#if !defined(__linux__) || !defined(__x86_64__) || __SIZEOF_POINTER__ != 8
++#error Native x86-64 Linux only
++#endif
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <locale.h>
++#include <wchar.h>
++#include <limits.h>
++#include <sys/auxv.h>
++#include <sys/utsname.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++extern int mac_entry(int,char **,char **,char **);
++uintptr_t wsm_guard;
++int wsm_mb_cur_max;
++int wsm_compat_mode(const char *tool, const char *mode) {
++    const char *pref = getenv("COMMAND_MODE");
++    (void)tool; (void)mode;
++    return !pref || strcmp(pref, "legacy");
++}
++char *wsm_locale(int c,const char *locale) {
++    static const int map[]={LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME, LC_MESSAGES};
++    if (c<0 || c>=7) return NULL;
++    return setlocale(map[c],locale);
++}
++int wsm_sysctl(const int *mib,unsigned n,void *out,size_t *size,const void *write,size_t len) {
++    struct utsname host;
++    if (write || len) {errno=EPERM;return -1;}
++    if (!mib || n!=2 || !size) {errno=EINVAL;return -1;}
++    if (uname(&host)) return -1;
++    const char *s=NULL;
++    if (mib[0]==1) {
++        switch(mib[1]){
++            case 1:s=host.sysname;break;
++            case 2:s=host.release;break;
++            case 4:s=host.version;break;
++            case 10:s=host.nodename;break;
++        }
++    } else if(mib[0]==6 && (mib[1]==1 || mib[1]==2)) s=host.machine;
++    if (!s) {errno=ENOENT;return -1;}
++    size_t need=strlen(s)+1, cap=*size;
++    *size=need;
++    if (!out) return 0;
++    if (cap<need) {errno=ENOMEM;return -1;}
++    memcpy(out,s,need);
++    return 0;
++}
++// pwd compares the device and inode fields only (Darwin stat$INODE64).
++struct mac_identity { int32_t dev; uint16_t mode,nlink; uint64_t ino; };
++int wsm_identity(const char *name,struct mac_identity *dst) {
++    struct stat st;
++    if(stat(name,&st))return -1;
++    *dst=(struct mac_identity){st.st_dev,st.st_mode,st.st_nlink,st.st_ino};
++    return 0;
++}
++int wsm_no_sethostname(const char *s,size_t n){(void)s;(void)n;errno=EPERM;return -1;}
++int main(int argc,char **argv,char **envp) {
++    const void *rnd=(void *)getauxval(AT_RANDOM);
++    if (!rnd) return 126;
++    memcpy(&wsm_guard,rnd,sizeof(wsm_guard));
++    setlocale(LC_CTYPE,"");
++    wsm_mb_cur_max=MB_CUR_MAX;
++    char *apple[]={argv[0],NULL};
++    return mac_entry(argc,argv,envp,apple);
++}
++
++// Darwin echo uses byte and wide output on the same FILE. Keep stdout byte-oriented.
++wint_t wsm_putwchar(wchar_t c) {
++    char bytes[MB_LEN_MAX];
++    mbstate_t state={0};
++    size_t n=wcrtomb(bytes,c,&state);
++    if(n==(size_t)-1 || fwrite(bytes,1,n,stdout)!=n)return WEOF;
++    return c;
++}
+diff --git b/wsl-native/local/audit.py b/wsl-native/local/audit.py
+new file mode 100644
+index 0000000..0659348
+--- /dev/null
++++ b/wsl-native/local/audit.py
+@@ -0,0 +1,43 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Read-only inventory of a mounted macOS root or a staged set of files."""
++import argparse, plistlib, struct
++from pathlib import Path
++CPU={0x01000007:'x86_64',0x0100000c:'arm64',7:'i386',12:'arm'}
++KEYS=['System/Library/Kernels/kernel','usr/lib/dyld','bin/ls','usr/bin/uname','sbin/launchd',
++      'System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow',
++      'System/Library/CoreServices/Finder.app/Contents/MacOS/Finder',
++      'System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer']
++def arch(cpu,sub):
++    if cpu==0x0100000c and sub&0xffffff==2:return 'arm64e'
++    return CPU.get(cpu,hex(cpu))
++def slices(p):
++    if not p.is_file():return []
++    with p.open('rb') as fp:b=fp.read(4096)
++    if len(b)<12:return []
++    magic,n=struct.unpack_from('>II',b)
++    if magic in (0xcafebabe,0xcafebabf):
++        stride=20 if magic==0xcafebabe else 32
++        if n>64 or 8+n*stride>len(b):return []
++        return [arch(*struct.unpack_from('>II',b,8+i*stride)) for i in range(n)]
++    if magic in (0xcffaedfe,0xcefaedfe):return [arch(*struct.unpack_from('<II',b,4))]
++    return []
++def main():
++    ap=argparse.ArgumentParser()
++    ap.add_argument('root',type=Path)
++    ap.add_argument('--inventory',type=Path,help='existing full-tree file listing for a staged root')
++    args=ap.parse_args()
++    r=args.root.resolve()
++    version=plistlib.loads((r/'System/Library/CoreServices/SystemVersion.plist').read_bytes())
++    print('Source:',version['ProductName'],version['ProductVersion'],version['ProductBuildVersion'])
++    missing=[]
++    for key in KEYS:
++        names=slices(r/key)
++        print('/'+key,', '.join(names) or 'missing')
++        if 'x86_64' not in names:missing.append(Path(key).name)
++    paths=(args.inventory.read_text().splitlines() if args.inventory else
++           [str(p.relative_to(r)) for p in r.rglob('dyld_shared_cache_x86*') if p.is_file()])
++    intel=[x for x in paths if Path(x).name in ('dyld_shared_cache_x86_64','dyld_shared_cache_x86_64h')]
++    print('x86_64 dyld shared cache:',', '.join(intel) or 'missing')
++    if not intel:missing.append('dyld_shared_cache_x86_64')
++    print('Intel desktop prerequisites missing:',', '.join(missing) or 'none detected; boot not verified')
++if __name__=='__main__':main()
+diff --git b/wsl-native/local/deploy.sh b/wsl-native/local/deploy.sh
+new file mode 100644
+index 0000000..b6125ea
+--- /dev/null
++++ b/wsl-native/local/deploy.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -euo pipefail
++cd "$(dirname "$0")"
++src=$PWD
++export PATH=/mnt/c/Windows/System32:$PATH
++work=$HOME/wsm-x86
++test "$(uname -m)" = x86_64
++python3 -B native.py
++python3 -B audit.py "$work/input" --inventory "$work/paths.txt" | tee "$work/native/architecture.txt"
++cp "$work/build.json" "$work/native/"
++cd "$work/native"
++sha256sum echo hostname pwd uname true false printenv basename dirname yes what > SHA256SUMS
++win(){ wsl.exe -d WSM-Local -u root --cd / --exec "$@"; }
++win /bin/sh -ec 'test "$(uname -m)" = x86_64; test ! -e /home/wsm/pid; mkdir -p /opt/wsm/native; chmod 755 /opt/wsm /opt/wsm/native' </dev/null
++tar --mode='u+rwX,go+rX,go-w' --owner=0 --group=0 -cf - echo pwd hostname uname true false printenv basename dirname yes what architecture.txt build.json SHA256SUMS | win /usr/bin/tar -C /opt/wsm/native -xpf -
++win /bin/dd of=/usr/local/bin/wsm.next <"$src/wsm"
++win /bin/sh -ec 'chmod 755 /usr/local/bin/wsm.next; mv /usr/local/bin/wsm.next /usr/local/bin/wsm' </dev/null
++wsl.exe -d WSM-Local --cd /home/wsm --exec /usr/local/bin/wsm --check </dev/null
+diff --git b/wsl-native/local/inputs.sha256 b/wsl-native/local/inputs.sha256
+new file mode 100644
+index 0000000..15ce2da
+--- /dev/null
++++ b/wsl-native/local/inputs.sha256
+@@ -0,0 +1,11 @@
++d7879b0d088c1dd7a71c2909ed4df6a4d7002b01a0d3ccf67c071a4a11c8c01d  input/bin/echo
++eac6059f072cfb6ff3eaf76d50d083a5733dd7bd4096f2d2d11903aa4cddc06d  input/bin/pwd
++33ec8362f3939cde0f292572c8474ad937a0aff520ad1d1a80396325a012a081  input/bin/hostname
++0d7233119152bf4785f3ef148abcab615f4a4ae3ee8b2f1e72eed51c35212db3  input/usr/bin/true
++098caa8bea93c75c4e149e436626d535a1e00eaff72569194d170e0b95a50bad  input/usr/bin/false
++cd64921fefa266e4e608abe4d1db976aacbc5c63d5af0e681460af58a1005794  input/usr/bin/uname
++f5c8543daba1600272936484717c0261f88f4581ef8b516a1b12ba1326c5431e  input/usr/bin/dirname
++192b040dbc93264442ad5833bd10c42b0086fada7c289b5c5c9ce2849713f7d2  input/usr/bin/basename
++cb14c4f63109ed36d3c145bbfa831c7c31f0f80e9248109490254644f4822134  input/usr/bin/printenv
++2dcb87b756e9d0e8079ed29043a82d428bd2d58bd0393a85afcd8b96995c196b  input/usr/bin/yes
++598bfbd02f42b67e8f5163a2924a4988c8f4394a1fdc17bc021c8f9426541458  input/usr/bin/what
+diff --git b/wsl-native/local/layout.ld b/wsl-native/local/layout.ld
+new file mode 100644
+index 0000000..31ef76e
+--- /dev/null
++++ b/wsl-native/local/layout.ld
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++SECTIONS {
++  .mac_text ALIGN(4096) : { KEEP(*(.mac_text)) }
++  .mac_const ALIGN(4096) : { KEEP(*(.mac_const)) }
++  .mac_data ALIGN(4096) : { KEEP(*(.mac_data)) }
++} INSERT AFTER .text;
+diff --git b/wsl-native/local/native.py b/wsl-native/local/native.py
+new file mode 100644
+index 0000000..341e825
+--- /dev/null
++++ b/wsl-native/local/native.py
+@@ -0,0 +1,143 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Link the local 26B131 Intel command slices as ELF; no CPU translator."""
++import hashlib, json, os, platform, struct, subprocess, tempfile
++from pathlib import Path
++SRC = Path(__file__).resolve().parent
++WORK = Path.home()/'wsm-x86'
++SYMS = {('_'+s):s for s in """
++err errx exit ferror fflush fwrite getenv getopt optind optarg printf
++putchar putwchar mbtowc strlen strcmp strchr strrchr mbrlen puts dirname
++getcwd gethostname memcmp memcpy write environ fprintf fopen fclose getc warn
++__stack_chk_fail
++""".split()}
++SYMS.update({'_putwchar':'wsm_putwchar','___stack_chk_guard':'wsm_guard','___stdoutp':'stdout','___stderrp':'stderr',
++             '___stdinp':'stdin','_sysctl':'wsm_sysctl','_compat_mode':'wsm_compat_mode',
++             '_stat$INODE64':'wsm_identity','___mb_cur_max':'wsm_mb_cur_max',
++             '_sethostname':'wsm_no_sethostname','_setlocale':'wsm_locale','_basename':'__xpg_basename'})
++
++def require(ok,name):
++    if not ok:raise ValueError(name)
++
++def intel(raw):
++    magic,count=struct.unpack_from('>II',raw)
++    require(magic==0xcafebabe and 0<count<=16,'not a universal Mach-O')
++    for i in range(count):
++        cpu,sub,off,size,_=struct.unpack_from('>IIIII',raw,8+i*20)
++        if cpu==0x1000007:
++            require(off+size<=len(raw),'truncated slice')
++            return raw[off:off+size]
++    raise ValueError('x86_64 slice absent')
++
++def parse(blob):
++    magic,cpu,sub,typ,n,cmdbytes,flags,_=struct.unpack_from('<8I',blob)
++    require((magic,cpu,typ)==(0xfeedfacf,0x1000007,2),'not x86_64 MH_EXECUTE')
++    off=32; segs=[]; fix=entry=None
++    for _ in range(n):
++        cmd,size=struct.unpack_from('<II',blob,off)
++        require(size>=8 and off+size<=32+cmdbytes<=len(blob),'bad load command')
++        if cmd==0x19:
++            name,addr,vm,at,length,_,prot=struct.unpack_from('<16s4Q2I',blob,off+8)
++            name=name.rstrip(b'\0').decode()
++            require(at+length<=len(blob) and length<=vm,'bad segment')
++            segs.append((name,addr,vm,at,length,prot))
++        if cmd==0x80000028:entry=struct.unpack_from('<Q',blob,off+8)[0]
++        if cmd==0x80000034:
++            at,length=struct.unpack_from('<II',blob,off+8)
++            fix=blob[at:at+length]
++        off+=size
++    return segs,entry,fix
++
++def relocations(fix,segs,base,data):
++    if not fix:return {}
++    ver,starts,imports,symbols,count,fmt,sfmt=struct.unpack_from('<7I',fix)
++    require(ver==sfmt==0 and fmt==1 and count<256,'unsupported imports')
++    names=[]
++    for i in range(count):
++        meta=struct.unpack_from('<I',fix,imports+4*i)[0]
++        require(meta&0x1ff==1,'only strong libSystem bindings supported')
++        key=fix[symbols+(meta>>9):].split(b'\0',1)[0].decode()
++        require(key in SYMS,'unmapped import: '+key)
++        names.append(SYMS[key])
++    links={}
++    n=struct.unpack_from('<I',fix,starts)[0]
++    require(n==len(segs),'segment table mismatch')
++    for i in range(n):
++        skip=struct.unpack_from('<I',fix,starts+4+4*i)[0]
++        if not skip:continue
++        pos=starts+skip
++        _,page,form,rel,_,pages=struct.unpack_from('<IHHQIH',fix,pos)
++        require(form==6 and rel==segs[i][1]-base and segs[i][0] in ('__DATA','__DATA_CONST'),'unsupported pointer table')
++        for j in range(pages):
++            start=struct.unpack_from('<H',fix,pos+22+j*2)[0]
++            if start==0xffff:continue
++            require(start<page,'multi-start chain')
++            ptr=rel+j*page+start
++            while True:
++                require(ptr+8<=rel+segs[i][2] and ptr not in links and ptr%8==0,'bad chain')
++                word=struct.unpack_from('<Q',data,ptr)[0]
++                if word>>63:
++                    require((word>>24)&255==0,'unsupported addend')
++                    value=names[word&0xffffff]
++                else:
++                    target=word&((1<<36)-1)
++                    require(target<len(data) and not ((word>>36)&255),'bad rebase')
++                    value=f'mac_base+{target}'
++                links[ptr]=value
++                step=(word>>51)&4095
++                if not step:break
++                ptr+=step*4
++    return links
++
++def link(raw,name,folder):
++    # No instruction rewriting: only symbol slots in data segments are relocated.
++    blob=intel(raw)
++    segs,entry,fix=parse(blob)
++    parts=[s for s in segs if s[0] not in ('__PAGEZERO','__LINKEDIT')]
++    base=parts[0][1]
++    require(parts[0][0]=='__TEXT' and 0<entry<parts[0][4],'missing LC_MAIN')
++    buf=bytearray()
++    for key,addr,vm,at,length,prot in parts:
++        require(addr-base==len(buf) and vm<=4<<20 and vm%4096==0,'layout')
++        buf+=blob[at:at+length]+bytes(vm-length)
++    relocs=relocations(fix,segs,base,buf)
++    with tempfile.TemporaryDirectory(dir=WORK) as temp:
++        d=Path(temp)
++        (d/'image').write_bytes(buf)
++        lines=['.global mac_entry,mac_base',f'.set mac_entry,mac_base+{entry}']
++        for key,addr,vm,at,length,prot in parts:
++            region,attr={'__TEXT':('text','ax'),'__DATA_CONST':('const','a'),'__DATA':('data','aw')}[key]
++            lines.append(f'.section .mac_{region},"{attr}",@progbits')
++            if key=='__TEXT':lines.append('mac_base:')
++            cursor=addr-base;end=cursor+vm
++            for off,sym in sorted(relocs.items()):
++                if not cursor<=off<end:continue
++                if off>cursor:lines.append(f'.incbin "image",{cursor},{off-cursor}')
++                lines.append('.quad '+sym)
++                cursor=off+8
++            if end>cursor:lines.append(f'.incbin "image",{cursor},{end-cursor}')
++        lines.append('.section .note.GNU-stack,"",@progbits')
++        (d/'mac.S').write_text('\n'.join(lines)+'\n')
++        exe=folder/name
++        subprocess.run(['gcc','-static','-O2','-fno-pie','-no-pie','-Wl,-z,noexecstack','-Wl,-T,'+str(SRC/'layout.ld'),str(SRC/'abi.c'),'mac.S','-o',str(exe)],cwd=d,check=True)
++        subprocess.run(['objcopy','--dump-section','.mac_text=text.verify',str(exe),'check.elf'],cwd=d,check=True)
++        actual=(d/'text.verify').read_bytes()
++        require(actual==buf[:parts[0][2]],'code not byte-identical')
++        return {'entry':entry,'text_bytes':len(actual),'text_sha256':hashlib.sha256(actual).hexdigest(),
++                'bindings':len(relocs),'elf_sha256':hashlib.sha256(exe.read_bytes()).hexdigest()}
++
++def main():
++    require(platform.machine()=='x86_64','build on x86-64')
++    os.umask(0o077)
++    out=WORK/'native'
++    out.mkdir(exist_ok=True)
++    report={}
++    for row in (SRC/'inputs.sha256').read_text().splitlines():
++        digest,rel=row.split()
++        raw=(WORK/rel).read_bytes()
++        require(hashlib.sha256(raw).hexdigest()==digest,'unexpected source: '+rel)
++        name=Path(rel).name
++        report[name]=link(raw,name,out)
++        print(name,report[name]['text_bytes'],'bytes of identical Intel __TEXT')
++    (WORK/'build.json').write_text(json.dumps(report,indent=2)+'\n')
++
++if __name__=='__main__':main()
+diff --git b/wsl-native/local/stage-inputs.sh b/wsl-native/local/stage-inputs.sh
+new file mode 100644
+index 0000000..6e111f6
+--- /dev/null
++++ b/wsl-native/local/stage-inputs.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-3.0-or-later
++# Extract the exact, allowlisted local command files; no network or CPU translation.
++set -euo pipefail
++umask 077
++cd "$(dirname "$0")"
++src=$PWD
++export PATH=/mnt/c/Windows/System32:$PATH
++mkdir -p "$HOME/wsm-x86"
++cd "$HOME/wsm-x86"
++tmp=$(mktemp -d)
++trap 'rm -f "$tmp/source.tar"; rmdir "$tmp"' EXIT
++wsl.exe -d WSM-Local -u root --cd / --exec /bin/sh -ec '
++    mount -t ext4 -o loop,ro,noload,nosuid,nodev,noexec /opt/wsm/macos-26B131.ext4 /mnt/source
++    trap "cd /; umount /mnt/source" EXIT
++    cd /mnt/source/data/root
++    /usr/bin/tar -cf - bin/echo bin/hostname bin/pwd bin/ls usr/bin/true usr/bin/false usr/bin/uname usr/bin/dirname usr/bin/basename usr/bin/printenv usr/bin/what usr/bin/yes usr/lib/dyld sbin/launchd System/Library/Kernels/kernel System/Library/CoreServices/SystemVersion.plist System/Library/CoreServices/Finder.app/Contents/MacOS/Finder System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
++    /bin/busybox find . -name "dyld_shared_cache_x86*" -print >&2
++' </dev/null > "$tmp/source.tar" 2>scan.log
++grep '^\./.*dyld_shared_cache_x86' scan.log >paths.txt || test "$?" = 1
++mkdir -p input
++tar --no-same-owner -C input -xf "$tmp/source.tar"
++sha256sum -c "$src/inputs.sha256"
+diff --git b/wsl-native/local/wsm b/wsl-native/local/wsm
+new file mode 100644
+index 0000000..ff01ca8
+--- /dev/null
++++ b/wsl-native/local/wsm
+@@ -0,0 +1,44 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++set -eu
++root=/opt/wsm/native
++export PATH=/bin:/usr/bin
++case "${1:---check}" in
++  --check)
++    cat "$root/architecture.txt"
++    echo "Runtime: WSL 2 / Linux x86_64, direct Intel instructions, Linux ABI bridge"
++    echo "Programs: uname echo pwd hostname true false printenv basename dirname yes what"
++    cd "$root"
++    sha256sum -c SHA256SUMS
++    test "$(./uname -m)" = x86_64
++    test "$(./echo WSM Intel)" = "WSM Intel"
++    test "$(./basename /Users/test/file.txt .txt)" = file
++    test "$(./dirname /Users/test/file.txt)" = /Users/test
++    test "$(./pwd)" = "$root"
++    test "$(./hostname)" = "$(cat /proc/sys/kernel/hostname)"
++    test "$(WSM_TEST=verified ./printenv WSM_TEST)" = verified
++    ./true
++    rc=0; ./false || rc=$?; test "$rc" = 1
++    test "$(./yes WSM | head -1)" = WSM
++    test "$(echo '@(#)WSM' | ./what)" = "$(printf '\tWSM')"
++    echo "PASS: 11 native command checks"
++    ;;
++  --probe) exec "$root/uname" -srm ;;
++  --info) cat "$root/architecture.txt" ;;
++  --desktop) cat "$root/architecture.txt" >&2; echo 'No native x86_64 desktop on this image.' >&2; exit 3 ;;
++  *)
++    case "$1" in
++      run) shift;;
++    esac
++    name=${1:-}
++    case "$name" in
++      /usr/bin/*) name=${name#/usr/bin/};;
++      /bin/*) name=${name#/bin/};;
++    esac
++    case "$name" in
++      uname|echo|pwd|hostname|true|false|printenv|basename|dirname|yes|what)
++        shift; exec "$root/$name" "$@";;
++      *) echo 'Usage: wsm [--check|--probe|--info|--desktop|run COMMAND ...]' >&2; exit 2;;
++    esac
++    ;;
++esac
