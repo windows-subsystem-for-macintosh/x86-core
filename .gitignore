@@ -1,0 +1,25 @@
+
+# regenerable caches and build outputs
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.log
+# regenerable archives and bundles
+*.tar.gz
+*.bundle
+# verification and test outputs
+VERIFICATION.txt
+SHA256SUMS
+*.sha256
+baseline.sha
+receipts/
+regression.txt
+# OS junk
+.DS_Store
+Thumbs.db
+
